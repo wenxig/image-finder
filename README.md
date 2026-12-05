@@ -16,7 +16,20 @@ Rust 最多并行解码 4 张图片，按显示方向和白色背景生成 32×3
 
 指纹保存在系统用户缓存目录下的 `image-finder/fingerprints-v1.sqlite3`，也可通过 `IMAGE_FINDER_CACHE_DIR` 指定缓存目录。重复扫描时会检查文件元数据，新增或变更的图片重新解码，失败文件每次重试。更改阈值可复用同一份指纹。
 
-每张图的指纹占 3 KiB，扫描 2,000 张图约需 6 MiB 指纹空间，另需并行解码的原图内存。每个无序文件对只比较一次，配对次数随图片数平方增长。Bun 按子命令分发，后续搜图重命名可以使用独立子命令。
+每张图的指纹占 3 KiB，扫描 2,000 张图约需 6 MiB 指纹空间，另需并行解码的原图内存。每个无序文件对只比较一次，配对次数随图片数平方增长。
+
+## yande.re 以图搜图
+
+```sh
+bun index.ts similar "./图片目录" --threshold 96 --json similar-report.json --html similar-report.html
+bun index.ts update similar-report.json
+```
+
+`similar` 对单张图片或目录内的图片缩放到最长边 128 像素，再以 PNG data URL 上传到 Yande.re，读取搜图页面后下载候选图，并通过 Rust 的相同指纹算法复核相似度。相似度高于阈值时读取图片页面的 artist、copyright 和 character 标签，以最高分的匹配按 `[作者](原作)角色-短哈希.扩展名` 命名。同类标签用逗号连接，短哈希取本地图片 SHA-256 的前 8 位。加 `--no-rename` 可保留原名。
+
+报告优先使用详情页左栏的原始 PNG 或原图查看地址。左栏只提供样图时，从页面内嵌数据读取全尺寸原图。远端原图的宽或高超过本地 5%，或宽高都在 5% 容差内且文件字节数超过 5% 时，JSON 和 HTML 报告会标记可更新。`update` 下载这些原图，校验文件后替换本地图，按实际格式调整扩展名，并刷新两份报告。`update --all` 可跳过 5% 的尺寸门槛。
+
+`--json` 和 `--html` 可指定报告路径。默认写入当前目录的 `similar-report.json` 和 `similar-report.html`。`update` 默认沿用 JSON 记录的 HTML 路径，也可用 `--html` 指定。搜图或更新失败会写入报告，命令退出码为 2。
 
 ```sh
 bun test

@@ -69,18 +69,30 @@ impl Fingerprint {
         }
     }
 
-    fn similarity(&self, other: &Self, threshold: f64) -> Option<f64> {
-        let shape = self.aspect.min(other.aspect) / self.aspect.max(other.aspect);
-        if 100.0 * shape < threshold {
-            return None;
-        }
+    fn score(&self, other: &Self) -> f64 {
+        self.score_with_shape(other, self.shape(other))
+    }
+
+    fn shape(&self, other: &Self) -> f64 {
+        self.aspect.min(other.aspect) / self.aspect.max(other.aspect)
+    }
+
+    fn score_with_shape(&self, other: &Self, shape: f64) -> f64 {
         let difference: u32 = self
             .pixels
             .iter()
             .zip(&other.pixels)
             .map(|(a, b)| u32::from(a.abs_diff(*b)))
             .sum();
-        let score = 100.0 * shape * (1.0 - difference as f64 / (255.0 * self.pixels.len() as f64));
+        100.0 * shape * (1.0 - difference as f64 / (255.0 * self.pixels.len() as f64))
+    }
+
+    fn similarity(&self, other: &Self, threshold: f64) -> Option<f64> {
+        let shape = self.shape(other);
+        if 100.0 * shape < threshold {
+            return None;
+        }
+        let score = self.score_with_shape(other, shape);
         (score >= threshold).then_some(score)
     }
 }
@@ -193,9 +205,108 @@ fn scan(directory: &Path, threshold: f64, fast: bool) -> Result<ExitCode, Box<dy
     })
 }
 
+fn score_files(paths: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn Error>> {
+    if paths.len() < 2 {
+        return Err("score 需要至少两个图片路径".into());
+    }
+    let first = Fingerprint::read(Path::new(&paths[0]))?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut failed = false;
+    for path in &paths[1..] {
+        let path_ref = Path::new(path);
+        match Fingerprint::read(path_ref) {
+            Ok(other) => {
+                let item = json!({
+                    "path": path_ref.display().to_string(),
+                    "similarity": first.score(&other),
+                });
+                writeln!(out, "{item}")?;
+            }
+            Err(error) => {
+                failed = true;
+                eprintln!("跳过 {}：{error}", path_ref.display());
+            }
+        }
+    }
+    out.flush()?;
+    Ok(if failed {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn image_info(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
+    let bytes = fs::metadata(path)?.len();
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let format = reader.format().ok_or("无法识别图片格式")?;
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let (width, height) = decoder.dimensions();
+    use image::metadata::Orientation::*;
+    let (width, height) = match orientation {
+        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => (height, width),
+        _ => (width, height),
+    };
+    Ok(json!({
+        "path": path.display().to_string(),
+        "width": width,
+        "height": height,
+        "bytes": bytes,
+        "extensions": format.extensions_str(),
+    }))
+}
+
+fn info_files(paths: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn Error>> {
+    if paths.is_empty() {
+        return Err("info 需要至少一个图片路径".into());
+    }
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut failed = false;
+    for path in paths {
+        let path_ref = Path::new(path);
+        match image_info(path_ref) {
+            Ok(item) => writeln!(out, "{item}")?,
+            Err(error) => {
+                failed = true;
+                eprintln!("跳过 {}：{error}", path_ref.display());
+            }
+        }
+    }
+    out.flush()?;
+    Ok(if failed {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn write_search_thumbnail(path: &Path) -> Result<ExitCode, Box<dyn Error>> {
+    let mut decoder = ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?.thumbnail(128, 128);
+    image.apply_orientation(orientation);
+    let mut encoded = io::Cursor::new(Vec::new());
+    image.write_to(&mut encoded, image::ImageFormat::Png)?;
+    io::stdout().lock().write_all(encoded.get_ref())?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> Result<ExitCode, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let directory = args.next().ok_or("missing directory")?;
+    if directory == "score" {
+        return score_files(&args.collect::<Vec<_>>());
+    }
+    if directory == "info" {
+        return info_files(&args.collect::<Vec<_>>());
+    }
+    if directory == "search-thumbnail" {
+        let path = args.next().ok_or("search-thumbnail 需要图片路径")?;
+        return write_search_thumbnail(Path::new(&path));
+    }
     let threshold: f64 = args
         .next()
         .ok_or("missing threshold")?
