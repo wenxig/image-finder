@@ -36,7 +36,8 @@ test("reports scaled copies and continues after an unreadable file", async () =>
         ],
         { env: { ...process.env, IMAGE_FINDER_CACHE_DIR: join(dir, "cache") } },
       );
-    const result = scan();
+    const result = scan("--safe");
+    expect(scan().stdout.toString()).toBe(result.stdout.toString());
     expect(result.exitCode).toBe(2);
     expect(result.stderr.toString()).toContain("0.png");
     expect(JSON.parse(result.stdout.toString())).toEqual({
@@ -44,7 +45,7 @@ test("reports scaled copies and continues after an unreadable file", async () =>
       right: join(dir, "64.ppm"),
       similarity: 100,
     });
-    const repeated = scan("--threshold", "100");
+    const repeated = scan("--safe", "--threshold", "100");
     expect(repeated.stderr.toString()).toContain("复用 3 张");
     expect(repeated.stdout.toString()).toBe(result.stdout.toString());
 
@@ -54,7 +55,7 @@ test("reports scaled copies and continues after an unreadable file", async () =>
     ]);
     await Bun.write(join(dir, "32.ppm"), replacement);
     await rm(join(dir, "other.ppm"));
-    const changed = scan();
+    const changed = scan("--safe");
     expect(changed.stderr.toString()).toContain("复用 1 张");
     expect(changed.stdout.toString()).toBe("");
   } finally {

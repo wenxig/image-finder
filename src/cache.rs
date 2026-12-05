@@ -107,7 +107,7 @@ pub fn load_batch(
     db: Option<&mut Connection>,
     pool: &rayon::ThreadPool,
     paths: &[PathBuf],
-    read: fn(&Path) -> Result<Fingerprint, Box<dyn Error>>,
+    read: impl Fn(&Path) -> Result<Fingerprint, Box<dyn Error>> + Sync,
     rows: u32,
 ) -> Vec<Loaded> {
     use rayon::prelude::*;

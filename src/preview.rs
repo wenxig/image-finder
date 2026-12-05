@@ -11,7 +11,29 @@ use std::{
 const SAMPLES: usize = SIDE as usize * 4;
 const BAND_ROWS: usize = SAMPLES / 4;
 
-fn jpeg_band(input: BufReader<File>, pixels: &mut RgbImage) -> Option<f64> {
+#[derive(Clone, Copy)]
+pub enum Band {
+    Top,
+    SecondQuarter,
+}
+
+impl Band {
+    fn start(self) -> usize {
+        match self {
+            Self::Top => 0,
+            Self::SecondQuarter => SAMPLES / 4,
+        }
+    }
+    fn fingerprint_rows(self, full_len: usize) -> std::ops::Range<usize> {
+        let len = full_len / 4;
+        match self {
+            Self::Top => 0..len,
+            Self::SecondQuarter => len..2 * len,
+        }
+    }
+}
+
+fn jpeg_band(input: BufReader<File>, pixels: &mut RgbImage, band: Band) -> Option<f64> {
     use mozjpeg::{Decompress, Marker};
     let mut decoder = Decompress::with_markers(&[Marker::APP(1)])
         .from_reader(input)
@@ -34,7 +56,7 @@ fn jpeg_band(input: BufReader<File>, pixels: &mut RgbImage) -> Option<f64> {
     let mut line = vec![[0u8; 3]; decoder.width()];
     let mut next_y = 0;
     for (y, row) in pixels.rows_mut().enumerate() {
-        let target = sample_position(y, decoder.height());
+        let target = sample_position(y + band.start(), decoder.height());
         while next_y <= target {
             decoder.read_scanlines_into(&mut line).ok()?;
             next_y += 1;
@@ -51,7 +73,7 @@ fn sample_position(index: usize, dimension: usize) -> usize {
     (((2 * index + 1) as u64 * dimension as u64) / (2 * SAMPLES as u64)) as usize
 }
 
-fn png_band(input: BufReader<File>, pixels: &mut RgbImage) -> Option<f64> {
+fn png_band(input: BufReader<File>, pixels: &mut RgbImage, band: Band) -> Option<f64> {
     let mut decoder = png::Decoder::new(input);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -77,7 +99,7 @@ fn png_band(input: BufReader<File>, pixels: &mut RgbImage) -> Option<f64> {
     let channels = color.samples();
     let mut next_y = 0;
     for y in 0..BAND_ROWS {
-        let target = sample_position(y, h);
+        let target = sample_position(y + band.start(), h);
         while next_y < target {
             reader.next_row().ok()??;
             next_y += 1;
@@ -110,7 +132,7 @@ fn png_band(input: BufReader<File>, pixels: &mut RgbImage) -> Option<f64> {
 }
 
 #[cfg(target_os = "macos")]
-fn apple_webp(path: &Path) -> Option<Fingerprint> {
+fn apple_webp(path: &Path, band: Band) -> Option<Fingerprint> {
     use std::{
         ffi::{CString, c_char},
         os::unix::ffi::OsStrExt,
@@ -131,7 +153,7 @@ fn apple_webp(path: &Path) -> Option<Fingerprint> {
         apple_webp_thumbnail(path.as_ptr(), SIDE as usize, rgba.as_mut_ptr(), &mut aspect)
     };
     ok.then(|| Fingerprint {
-        pixels: rgba[..rgba.len() / 4]
+        pixels: rgba[band.fingerprint_rows(rgba.len())]
             .as_chunks::<4>()
             .0
             .iter()
@@ -141,22 +163,22 @@ fn apple_webp(path: &Path) -> Option<Fingerprint> {
     })
 }
 
-fn read(path: &Path) -> Result<Fingerprint, Box<dyn Error>> {
+fn read(path: &Path, band: Band) -> Result<Fingerprint, Box<dyn Error>> {
     let mut input = BufReader::new(File::open(path)?);
     let header = input.fill_buf()?;
     #[cfg(target_os = "macos")]
     if header.starts_with(b"RIFF")
         && header.get(8..12) == Some(b"WEBP")
-        && let Some(f) = apple_webp(path)
+        && let Some(f) = apple_webp(path, band)
     {
         return Ok(f);
     }
     let mut samples: RgbImage = ImageBuffer::new(SAMPLES as u32, BAND_ROWS as u32);
     let aspect = match header {
-        [137, 80, 78, 71, 13, 10, 26, 10, ..] => png_band(input, &mut samples),
+        [137, 80, 78, 71, 13, 10, 26, 10, ..] => png_band(input, &mut samples, band),
         // mozjpeg reports malformed streams by unwinding. Retry with the full decoder.
         [255, 216, 255, ..] => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            jpeg_band(input, &mut samples)
+            jpeg_band(input, &mut samples, band)
         }))
         .ok()
         .flatten(),
@@ -169,6 +191,8 @@ fn read(path: &Path) -> Result<Fingerprint, Box<dyn Error>> {
         });
     }
     let mut exact = Fingerprint::read(path)?;
+    let range = band.fingerprint_rows(exact.pixels.len());
+    exact.pixels.copy_within(range, 0);
     exact.pixels.truncate((SIDE * SIDE / 4 * 3) as usize);
     Ok(exact)
 }
@@ -178,10 +202,14 @@ pub fn candidates(
     paths: &[PathBuf],
     pool: &rayon::ThreadPool,
     threshold: f64,
+    band: Band,
 ) -> (Vec<PathBuf>, usize) {
-    let mut db = cache::open("preview-bands-v1.sqlite3")
-        .map_err(|e| eprintln!("预筛缓存不可用：{e}"))
-        .ok();
+    let mut db = cache::open(match band {
+        Band::Top => "preview-bands-v1.sqlite3",
+        Band::SecondQuarter => "preview-middle-v1.sqlite3",
+    })
+    .map_err(|e| eprintln!("预筛缓存不可用：{e}"))
+    .ok();
     let mut keep = vec![false; paths.len()];
     let mut seen = Vec::<(usize, Fingerprint)>::new();
     let mut failures = 0;
@@ -191,9 +219,10 @@ pub fn candidates(
     for (batch, chunk) in paths.chunks(64).enumerate() {
         let start = batch * 64;
         show_progress(start, paths.len(), interactive);
-        for (offset, item) in cache::load_batch(db.as_mut(), pool, chunk, read, SIDE / 4)
-            .into_iter()
-            .enumerate()
+        for (offset, item) in
+            cache::load_batch(db.as_mut(), pool, chunk, |p| read(p, band), SIDE / 4)
+                .into_iter()
+                .enumerate()
         {
             let index = start + offset;
             hits += usize::from(item.reused);
@@ -221,8 +250,12 @@ pub fn candidates(
         .filter(|(_, keep)| *keep)
         .map(|(p, _)| p.clone())
         .collect();
+    let stage = match band {
+        Band::Top => "预筛",
+        Band::SecondQuarter => "二次筛选",
+    };
     eprintln!(
-        "预筛成功 {} 张，复用 {hits} 张预筛指纹，进入原图复核 {} 张",
+        "{stage}成功 {} 张，复用 {hits} 张预筛指纹，进入下一阶段 {} 张",
         seen.len(),
         selected.len()
     );

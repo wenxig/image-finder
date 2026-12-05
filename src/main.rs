@@ -1,6 +1,7 @@
 mod cache;
 mod preview;
-use image::{DynamicImage, ImageDecoder, ImageReader};
+mod thumbnail;
+use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use serde_json::json;
 use std::{
     env,
@@ -24,7 +25,21 @@ impl Fingerprint {
             .with_guessed_format()?
             .into_decoder()?;
         let orientation = decoder.orientation()?;
-        let mut image = DynamicImage::from_decoder(decoder)?;
+        let image = DynamicImage::from_decoder(decoder)?;
+        let (w, h) = (image.width(), image.height());
+        let thumb = match &image {
+            DynamicImage::ImageRgb8(rgb) if w >= SIDE && h >= SIDE => {
+                thumbnail::reduce::<3>(rgb, w, h)
+            }
+            DynamicImage::ImageRgba8(rgba) if w >= SIDE && h >= SIDE => {
+                thumbnail::reduce::<4>(rgba, w, h)
+            }
+            _ => Self::general_thumbnail(image),
+        };
+        Ok(Self::from_thumbnail(thumb, w, h, orientation))
+    }
+
+    fn general_thumbnail(mut image: DynamicImage) -> DynamicImage {
         // Composite before averaging so invisible RGB values cannot affect matches.
         if image.color().has_alpha() {
             let mut rgba = image.into_rgba8();
@@ -38,18 +53,20 @@ impl Fingerprint {
             }
             image = DynamicImage::ImageRgba8(rgba);
         }
-        let (w, h) = (image.width(), image.height());
-        let mut thumb = image.thumbnail_exact(SIDE, SIDE);
+        image.thumbnail_exact(SIDE, SIDE)
+    }
+
+    fn from_thumbnail(mut thumb: DynamicImage, w: u32, h: u32, orientation: Orientation) -> Self {
         thumb.apply_orientation(orientation);
         use image::metadata::Orientation::*;
         let aspect = match orientation {
             Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => h as f64 / w as f64,
             _ => w as f64 / h as f64,
         };
-        Ok(Self {
+        Self {
             pixels: thumb.into_rgb8().into_raw(),
             aspect,
-        })
+        }
     }
 
     fn similarity(&self, other: &Self, threshold: f64) -> Option<f64> {
@@ -102,10 +119,16 @@ fn scan(directory: &Path, threshold: f64, fast: bool) -> Result<ExitCode, Box<dy
         .num_threads(threads)
         .build()?;
     let (paths, mut failures) = if fast {
-        preview::candidates(&paths, &pool, threshold)
+        let (paths, failed) = preview::candidates(&paths, &pool, threshold, preview::Band::Top);
+        let (paths, skipped) =
+            preview::candidates(&paths, &pool, threshold, preview::Band::SecondQuarter);
+        (paths, failed + skipped)
     } else {
         (paths, 0)
     };
+    let mut db = cache::open("fingerprints-v1.sqlite3")
+        .map_err(|err| eprintln!("指纹缓存不可用：{err}"))
+        .ok();
     let mut images: Vec<(&Path, Fingerprint)> = Vec::with_capacity(paths.len());
     let mut matches = 0u64;
     let total = paths.len();
@@ -113,9 +136,6 @@ fn scan(directory: &Path, threshold: f64, fast: bool) -> Result<ExitCode, Box<dy
 
     let interactive = io::stderr().is_terminal();
     let results_on_terminal = interactive && io::stdout().is_terminal();
-    let mut db = cache::open("fingerprints-v1.sqlite3")
-        .map_err(|err| eprintln!("指纹缓存不可用：{err}"))
-        .ok();
     let mut hits = 0;
     let mut done = 0;
     for batch in paths.chunks(64) {
