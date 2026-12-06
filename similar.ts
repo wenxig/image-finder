@@ -349,11 +349,34 @@ async function moveWithoutOverwrite(
   }
 }
 
-function spawnRust(command: string, paths: string[], cargoCwd: string) {
-  return Bun.spawn(
-    ["cargo", "run", "--release", "--locked", "--quiet", "--", command, ...paths],
-    { cwd: cargoCwd, stdout: "pipe", stderr: "pipe" },
-  );
+async function buildRust(cwd: string): Promise<string> {
+  const build = Bun.spawn(["cargo", "build", "--release", "--locked", "--bin", "image-finder", "--message-format=json-render-diagnostics"], {
+    cwd, stdout: "pipe", stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(build.stdout).text(), new Response(build.stderr).text(), build.exited,
+  ]);
+  if (code !== 0) throw new Error(stderr.trim() || `Cargo 退出码 ${code}`);
+  for (const line of stdout.trim().split("\n")) {
+    const artifact = JSON.parse(line);
+    if (artifact.target?.name === "image-finder" && typeof artifact.executable === "string")
+      return artifact.executable;
+  }
+  throw new Error("Cargo 未返回 image-finder 的可执行文件");
+}
+
+const rustBuilds = new Map<string, Promise<string>>();
+
+async function spawnRust(command: string, paths: string[], cargoCwd: string) {
+  let executable = rustBuilds.get(cargoCwd);
+  if (!executable) {
+    executable = buildRust(cargoCwd).catch((error) => {
+      rustBuilds.delete(cargoCwd);
+      throw error;
+    });
+    rustBuilds.set(cargoCwd, executable);
+  }
+  return Bun.spawn([await executable, command, ...paths], { cwd: cargoCwd, stdout: "pipe", stderr: "pipe" });
 }
 
 async function runRust(
@@ -362,7 +385,7 @@ async function runRust(
   cargoCwd: string,
 ): Promise<Array<Record<string, unknown>>> {
   if (!paths.length) return [];
-  const process = spawnRust(command, paths, cargoCwd);
+  const process = await spawnRust(command, paths, cargoCwd);
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -420,7 +443,7 @@ async function scores(
 }
 
 async function searchThumbnail(path: string, cargoCwd: string): Promise<ArrayBuffer> {
-  const process = spawnRust("search-thumbnail", [path], cargoCwd);
+  const process = await spawnRust("search-thumbnail", [path], cargoCwd);
   const [png, stderr, exitCode] = await Promise.all([
     new Response(process.stdout).arrayBuffer(),
     new Response(process.stderr).text(),
@@ -442,18 +465,7 @@ async function responseError(response: Response, action: string): Promise<Error>
   return new Error(`${action}失败（HTTP ${response.status}）${detail ? `：${detail}` : ""}`);
 }
 
-async function findCandidates(png: ArrayBuffer, serviceUrl: string, fetcher: Fetcher): Promise<SimilarResult[]> {
-  const url = new URL("/post/similar.json", serviceUrl);
-  url.searchParams.set("services", url.hostname);
-  const response = await fetcher(url, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      accept: "application/json",
-      "user-agent": "image-finder/0.1",
-    },
-    body: JSON.stringify({ url: `data:image/png;base64,${Buffer.from(png).toString("base64")}` }),
-  });
+async function searchResponse(response: Response) {
   if (!response.ok) throw await responseError(response, "上传搜图请求");
   let payload: unknown;
   try {
@@ -469,7 +481,24 @@ async function findCandidates(png: ArrayBuffer, serviceUrl: string, fetcher: Fet
     throw new Error(`上传搜图请求失败：${String(nested?.reason ?? record.reason ?? "未知错误")}`);
   if (typeof searchId !== "string" && typeof searchId !== "number")
     throw new Error("上传响应缺少 search_id");
-  const payloadData = nested ?? record;
+  return { searchId: String(searchId), data: nested ?? record };
+}
+
+async function findCandidates(png: ArrayBuffer, serviceUrl: string, fetcher: Fetcher): Promise<SimilarResult[]> {
+  const url = new URL("/post/similar.json", serviceUrl);
+  url.searchParams.set("services", url.hostname);
+  const headers = { accept: "application/json", "user-agent": "image-finder/0.1" };
+  let result = await searchResponse(await fetcher(url, {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ url: `data:image/png;base64,${Buffer.from(png).toString("base64")}` }),
+  }));
+  const errors = result.data.error;
+  if (Array.isArray(errors) && errors.length && errors.every((err) => err?.message === "Timed out")) {
+    url.searchParams.set("search_id", result.searchId);
+    result = await searchResponse(await fetcher(url, { headers }));
+  }
+  const { searchId, data: payloadData } = result;
   if (payloadData.error && (!Array.isArray(payloadData.error) || payloadData.error.length))
     throw new Error(`搜图服务返回错误：${JSON.stringify(payloadData.error)}`);
   if (Array.isArray(payloadData.posts)) {
@@ -631,6 +660,16 @@ async function imagePaths(input: string): Promise<string[]> {
     .sort((a, b) => a.localeCompare(b));
 }
 
+async function fileStamp(path: string): Promise<string> {
+  const stat = await lstat(path, { bigint: true });
+  if (!stat.isFile()) throw new Error("本地路径不是普通文件");
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("/");
+}
+
+async function checkFileStamp(path: string, stamp: string) {
+  if (await fileStamp(path) !== stamp) throw new Error("本地图片在搜图期间已变更，请重新搜图");
+}
+
 export async function searchImages(
   input: string,
   options: SearchOptions = {},
@@ -638,19 +677,13 @@ export async function searchImages(
   const threshold = options.threshold ?? DEFAULT_THRESHOLD;
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100)
     throw new Error("--threshold 应为 0 到 100 的数字");
+  const jobs = options.jobs ?? 8;
+  if (!Number.isInteger(jobs) || jobs < 1 || jobs > 32) throw new Error("--jobs 应为 1 到 32 的整数");
   const paths = await imagePaths(input);
   const cargoCwd = options.cargoCwd ?? import.meta.dir;
   if (options.reportPaths) await checkReportPaths(options.reportPaths, paths);
-  const infos = new Map<string, ImageInfo>();
-  for (let start = 0; start < paths.length; start += 128) {
-    for (const [path, info] of await localInfo(paths.slice(start, start + 128), cargoCwd)) {
-      infos.set(path, info);
-    }
-  }
   const fetcher = options.fetcher ?? networkFetch;
   const service = options.baseUrl ?? DEFAULT_SERVICE_URL;
-  const jobs = options.jobs ?? 8;
-  if (!Number.isInteger(jobs) || jobs < 1 || jobs > 32) throw new Error("--jobs 应为 1 到 32 的整数");
   const decode = limitConcurrency(2);
   const request = limitConcurrency(Math.min(16, jobs * 4));
   const pending = new Map<string, Promise<SearchEvidence>>();
@@ -661,19 +694,22 @@ export async function searchImages(
       })
     : undefined;
 
-  async function searchCached(sourcePath: string, local: ImageInfo, key: string) {
-    const hit = !options.refresh && cache?.read(key);
-    if (hit) return hit;
+  async function searchFresh(sourcePath: string, local: ImageInfo, key: string, stamp: string) {
     const active = pending.get(key);
     if (active) return active;
     const search = searchOne(sourcePath, local, {
       threshold, baseUrl: service, cargoCwd, fetcher, decode, request,
+    }).then(async (evidence) => {
+      await checkFileStamp(sourcePath, stamp);
+      if (!evidence.candidates.some((row) => row.error)) {
+        const { path, ...dimensions } = local;
+        cache?.write(key, { ...evidence, local: dimensions });
+      }
+      return evidence;
     });
     pending.set(key, search);
     try {
-      const evidence = await search;
-      if (!evidence.candidates.some((row) => row.error)) cache?.write(key, evidence);
-      return evidence;
+      return await search;
     } finally {
       pending.delete(key);
     }
@@ -682,24 +718,25 @@ export async function searchImages(
   let items: SearchItem[];
   try {
     items = await mapLimit(paths, jobs, async (sourcePath): Promise<SearchItem> => {
-      const local = infos.get(sourcePath) ??
-        { path: sourcePath, width: null, height: null, bytes: Bun.file(sourcePath).size };
+      const local = { path: sourcePath, width: null, height: null, bytes: null };
       const item: SearchItem = {
         sourcePath, path: sourcePath, local, status: "error", similarity: null, postUrl: null,
         tags: emptyTags(), original: null, remoteLarger: false, updateAvailable: false,
         renamed: false, matches: [], candidates: [],
       };
       try {
-        if (!infos.has(sourcePath)) throw new Error("无法读取本地图片");
-        const before = await lstat(sourcePath, { bigint: true });
-        if (!before.isFile()) throw new Error("本地路径不是普通文件");
+        const stamp = await fileStamp(sourcePath);
+        item.local.bytes = Bun.file(sourcePath).size;
         const digest = await fileDigest(sourcePath, "sha256");
         const key = JSON.stringify([service, threshold, digest]);
-        const evidence = await searchCached(sourcePath, local, key);
-        const after = await lstat(sourcePath, { bigint: true });
-        if (before.ino !== after.ino || before.dev !== after.dev || before.ctimeNs !== after.ctimeNs)
-          throw new Error("本地图片在搜图期间已变更，请重新搜图");
-        Object.assign(item, evidence);
+        const hit = options.refresh ? undefined : cache?.read(key);
+        const info = hit?.local ?? (await decode(() => localInfo([sourcePath], cargoCwd))).get(sourcePath);
+        if (!info) throw new Error("无法读取本地图片");
+        item.local = { ...info, path: sourcePath };
+        const evidence = hit ?? await searchFresh(sourcePath, item.local, key, stamp);
+        await checkFileStamp(sourcePath, stamp);
+        item.matches = evidence.matches;
+        item.candidates = evidence.candidates;
         const selected = item.matches[0];
         if (selected) {
           item.status = "matched";

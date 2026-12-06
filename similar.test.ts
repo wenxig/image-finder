@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -169,6 +170,87 @@ test("ignores a five percent dimension difference and updates larger matches fro
     expect(updated.items[0]!.updateAvailable).toBe(false);
     expect(await Bun.file(htmlPath).text()).toContain("已更新高清图");
     expect(await updateReport(jsonPath, { fetcher })).toEqual({ updated: 0, failed: 0 });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 180_000);
+
+test("shares requests for equal files and invalidates cached results by content, threshold, refresh and expiry", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "similar-cache-"));
+  const cacheDir = join(directory, "cache");
+  const a = join(directory, "a.ppm");
+  const b = join(directory, "b.ppm");
+  const bytes = ppm(32);
+  let uploads = 0;
+  const fetcher = async (...[input, init]: Parameters<typeof fetch>) => {
+    expect(new URL(String(input)).pathname).toBe("/post/similar.json");
+    expect(init?.method).toBe("POST");
+    uploads++;
+    await Bun.sleep(30);
+    return Response.json({ response: { search_id: "ok", posts: [] } });
+  };
+  const options = { cacheDir, rename: false, fetcher };
+  try {
+    await Promise.all([Bun.write(a, bytes), Bun.write(b, bytes)]);
+    const cold = await searchImages(directory, options);
+    expect(cold.items.map((i) => [i.path, i.status])).toEqual([[a, "no-match"], [b, "no-match"]]);
+    expect(uploads).toBe(1);
+    expect((await searchImages(directory, options)).items).toEqual(cold.items);
+    expect(uploads).toBe(1);
+
+    bytes[bytes.length - 1] = 255;
+    await Bun.write(a, bytes);
+    await searchImages(directory, options);
+    expect(uploads).toBe(2);
+    await searchImages(a, { ...options, threshold: 99 });
+    await searchImages(a, { ...options, refresh: true });
+    expect(uploads).toBe(4);
+    const db = new Database(join(cacheDir, "similar-v1.sqlite3"));
+    try {
+      db.exec("UPDATE searches SET expires = 0");
+    } finally {
+      db.close();
+    }
+    await searchImages(a, options);
+    expect(uploads).toBe(5);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 180_000);
+
+test("retries an IQDB timeout by search ID and leaves failed or changing inputs out of the cache", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "similar-retry-"));
+  const source = join(directory, "input.ppm");
+  const bytes = ppm(32);
+  const modified = bytes.slice();
+  modified[modified.length - 1] = 255;
+  let mode: "timeout" | "change" | "ok" = "timeout";
+  const calls: string[] = [];
+  const fetcher = async (...[input, init]: Parameters<typeof fetch>) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+    calls.push(method);
+    if (method === "GET") {
+      expect(url.pathname).toBe("/post/similar.json");
+      expect(url.searchParams.get("search_id")).toBe("mock-search");
+      expect(init?.body).toBeUndefined();
+      if (mode === "change") await Bun.write(source, modified);
+    }
+    const error = method === "POST" || mode === "timeout" ? [{ message: "Timed out" }] : [];
+    return Response.json({ response: { search_id: "mock-search", error, posts: [] } });
+  };
+  const options = { cacheDir: directory, rename: false, fetcher };
+  try {
+    await Bun.write(source, bytes);
+    expect((await searchImages(source, options)).items[0]?.error).toContain("Timed out");
+    mode = "change";
+    expect((await searchImages(source, options)).items[0]?.error).toContain("已变更");
+    await Bun.write(source, bytes);
+    mode = "ok";
+    const success = await searchImages(source, options);
+    expect(success.items[0]?.status).toBe("no-match");
+    expect((await searchImages(source, options)).items).toEqual(success.items);
+    expect(calls).toEqual(["POST", "GET", "POST", "GET", "POST", "GET"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

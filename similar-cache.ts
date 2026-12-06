@@ -2,9 +2,10 @@ import { Database } from "bun:sqlite";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { SearchItem } from "./similar";
+import type { ImageInfo, SearchItem } from "./similar";
 
 export type SearchEvidence = Pick<SearchItem, "matches" | "candidates">;
+type CachedEvidence = SearchEvidence & { local?: Omit<ImageInfo, "path"> };
 
 function cacheDirectory(): string {
   const home = homedir();
@@ -32,12 +33,22 @@ export async function openSearchCache(directory = cacheDirectory()) {
     );
     const put = db.query("INSERT OR REPLACE INTO searches VALUES (?, ?, ?)");
     return {
-      read(key: string): SearchEvidence | undefined {
-        const row = get.get(key, Date.now());
-        return row ? JSON.parse(row.evidence) : undefined;
+      read(key: string): CachedEvidence | undefined {
+        try {
+          const row = get.get(key, Date.now());
+          if (!row) return;
+          const parsed = JSON.parse(row.evidence);
+          if (Array.isArray(parsed?.matches) && Array.isArray(parsed?.candidates)) return parsed;
+        } catch (error) {
+          console.error("读取搜图缓存失败", error);
+        }
       },
-      write(key: string, evidence: SearchEvidence) {
-        put.run(key, Date.now() + 24 * 60 * 60 * 1000, JSON.stringify(evidence));
+      write(key: string, evidence: CachedEvidence) {
+        try {
+          put.run(key, Date.now() + 24 * 60 * 60 * 1000, JSON.stringify(evidence));
+        } catch (error) {
+          console.error("写入搜图缓存失败", error);
+        }
       },
       close() { db.close(); },
     };

@@ -25,7 +25,9 @@ bun index.ts similar "./图片目录" --threshold 96 --json similar-report.json 
 bun index.ts update similar-report.json
 ```
 
-`similar` 对单张图片或目录内的图片缩放到最长边 128 像素，再以 PNG data URL 上传到 Yande.re，读取搜图页面后下载候选图，并通过 Rust 的相同指纹算法复核相似度。相似度高于阈值时读取图片页面的 artist、copyright 和 character 标签，以最高分的匹配按 `[作者](原作)角色-短哈希.扩展名` 命名。同类标签用逗号连接，短哈希取本地图片 SHA-256 的前 8 位。加 `--no-rename` 可保留原名。
+`similar` 将图片缩放到最长边 128 像素，以 PNG data URL 上传到 Yande.re。上传响应包含完整候选列表时直接下载候选图，否则按 `search_id` 读取 HTML 结果页。IQDB 报告超时时，程序用同一 `search_id` 重试一次。Rust 逐张复核相似度，只对得分高于阈值的候选读取详情页的 artist、copyright 和 character 标签。程序按最高分匹配将图片命名为 `[作者](原作)角色-短哈希.扩展名`，同类标签用逗号连接，短哈希取本地图片 SHA-256 的前 8 位。加 `--no-rename` 可保留原名。
+
+默认同时处理 8 张图片，`--jobs` 可设为 1 到 32。报告和重命名按输入顺序处理。成功完成的搜图结果（包括无匹配）按文件内容 SHA-256、服务地址和阈值缓存 24 小时。重复扫描会重新校验文件内容，命中缓存时可离线生成报告。`--refresh` 强制重新联网搜图。`IMAGE_FINDER_CACHE_DIR` 可指定 SQLite 缓存目录。
 
 报告优先使用详情页左栏的原始 PNG 或原图查看地址。左栏只提供样图时，从页面内嵌数据读取全尺寸原图。远端原图的宽或高超过本地 5%，或宽高都在 5% 容差内且文件字节数超过 5% 时，JSON 和 HTML 报告会标记可更新。`update` 下载这些原图，校验文件后替换本地图，按实际格式调整扩展名，并刷新两份报告。`update --all` 可跳过 5% 的尺寸门槛。
 
