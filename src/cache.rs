@@ -24,8 +24,20 @@ pub fn open(filename: &str) -> Result<Connection, Box<dyn Error>> {
     Ok(db)
 }
 
-fn stamp(path: &Path) -> Option<Vec<u8>> {
-    let meta = fs::metadata(path).ok()?;
+pub fn stamp(path: &Path) -> Option<Vec<u8>> {
+    metadata_stamp(path, true)
+}
+
+// Unlinking a sibling hard link changes ctime on Unix, including during a batch.
+pub fn review_stamp(path: &Path) -> Option<Vec<u8>> {
+    metadata_stamp(path, false)
+}
+
+fn metadata_stamp(path: &Path, include_change_time: bool) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     #[cfg(unix)]
     let fields = {
         use std::os::unix::fs::MetadataExt;
@@ -35,12 +47,21 @@ fn stamp(path: &Path) -> Option<Vec<u8>> {
             meta.len(),
             meta.mtime() as u64,
             meta.mtime_nsec() as u64,
-            meta.ctime() as u64,
-            meta.ctime_nsec() as u64,
+            if include_change_time {
+                meta.ctime() as u64
+            } else {
+                0
+            },
+            if include_change_time {
+                meta.ctime_nsec() as u64
+            } else {
+                0
+            },
         ]
     };
     #[cfg(not(unix))]
     let fields = {
+        let _ = include_change_time;
         let modified = meta
             .modified()
             .ok()?

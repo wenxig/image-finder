@@ -12,7 +12,20 @@ rayon = "1.12.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde_json = "1"
 
-[dev-dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+md-5 = "0.10"
+open = "5"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "system-proxy"] }
+scraper = "0.24"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tiny_http = "0.12"
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 
 [build-dependencies]

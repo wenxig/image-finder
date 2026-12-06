@@ -1,4 +1,9 @@
 mod cache;
+mod review;
+mod similar;
+use clap::{Parser, Subcommand};
+use review::Pair;
+use std::path::PathBuf;
 mod preview;
 mod thumbnail;
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
@@ -117,7 +122,12 @@ fn show_progress(done: usize, total: usize, interactive: bool) {
     }
 }
 
-fn scan(directory: &Path, threshold: f64, fast: bool) -> Result<ExitCode, Box<dyn Error>> {
+fn scan(
+    directory: &Path,
+    threshold: f64,
+    fast: bool,
+    mut matched: impl FnMut(&Path, &Path, f64) -> io::Result<()>,
+) -> Result<ExitCode, Box<dyn Error>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -144,10 +154,9 @@ fn scan(directory: &Path, threshold: f64, fast: bool) -> Result<ExitCode, Box<dy
     let mut images: Vec<(&Path, Fingerprint)> = Vec::with_capacity(paths.len());
     let mut matches = 0u64;
     let total = paths.len();
-    let mut out = io::BufWriter::new(io::stdout().lock());
 
     let interactive = io::stderr().is_terminal();
-    let results_on_terminal = interactive && io::stdout().is_terminal();
+
     let mut hits = 0;
     let mut done = 0;
     for batch in paths.chunks(64) {
@@ -174,24 +183,14 @@ fn scan(directory: &Path, threshold: f64, fast: bool) -> Result<ExitCode, Box<dy
             };
             for (previous, other) in &images {
                 if let Some(score) = fingerprint.similarity(other, threshold) {
-                    let pair = json!({
-                        "left": previous.display().to_string(), "right": path.display().to_string(),
-                        "similarity": (score * 100.0).round() / 100.0,
-                    });
-                    if results_on_terminal {
-                        eprint!("\r\x1b[2K");
-                    }
-                    writeln!(out, "{pair}")?;
-                    if results_on_terminal {
-                        out.flush()?;
-                    }
+                    matched(previous, path, (score * 100.0).round() / 100.0)?;
                     matches += 1;
                 }
             }
             images.push((path, fingerprint));
         }
     }
-    out.flush()?;
+
     eprintln!("复用 {hits} 张图片的指纹");
     show_progress(total, total, interactive);
     eprintln!(
@@ -281,7 +280,7 @@ fn info_files(paths: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn Error>> 
     })
 }
 
-fn write_search_thumbnail(path: &Path) -> Result<ExitCode, Box<dyn Error>> {
+fn search_thumbnail(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()?;
@@ -290,13 +289,21 @@ fn write_search_thumbnail(path: &Path) -> Result<ExitCode, Box<dyn Error>> {
     image.apply_orientation(orientation);
     let mut encoded = io::Cursor::new(Vec::new());
     image.write_to(&mut encoded, image::ImageFormat::Png)?;
-    io::stdout().lock().write_all(encoded.get_ref())?;
-    Ok(ExitCode::SUCCESS)
+    Ok(encoded.into_inner())
 }
 
 fn main() -> Result<ExitCode, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    let directory = args.next().ok_or("missing directory")?;
+    let Some(directory) = args.next() else {
+        Cli::parse();
+        unreachable!()
+    };
+    if ["dedupe", "review", "similar", "update", "--help", "-h"]
+        .iter()
+        .any(|v| directory == *v)
+    {
+        return run(Cli::parse().command);
+    }
     if directory == "score" {
         return score_files(&args.collect::<Vec<_>>());
     }
@@ -305,7 +312,10 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     }
     if directory == "search-thumbnail" {
         let path = args.next().ok_or("search-thumbnail 需要图片路径")?;
-        return write_search_thumbnail(Path::new(&path));
+        io::stdout()
+            .lock()
+            .write_all(&search_thumbnail(Path::new(&path))?)?;
+        return Ok(ExitCode::SUCCESS);
     }
     let threshold: f64 = args
         .next()
@@ -321,5 +331,93 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         Some(v) if v == "--fast" => true,
         _ => return Err("unknown option".into()),
     };
-    scan(Path::new(&directory), threshold, fast)
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let result = scan(
+        Path::new(&directory),
+        threshold,
+        fast,
+        |left, right, similarity| {
+            writeln!(
+                out,
+                "{}",
+                json!({ "left": left,"right": right,"similarity":similarity })
+            )
+        },
+    )?;
+    out.flush()?;
+    Ok(result)
+}
+
+#[derive(Parser)]
+#[command(about = "图片查重与以图搜图")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+fn threshold(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|n| (0.0..=100.0).contains(n))
+        .ok_or_else(|| "阈值应为 0 到 100 的数字".into())
+}
+#[derive(Subcommand)]
+enum Commands {
+    /// 扫描本地目录并打开核验面板
+    Dedupe {
+        directory: PathBuf,
+        #[arg(long, default_value="96",value_parser=threshold)]
+        threshold: f64,
+        #[arg(long)]
+        safe: bool,
+    },
+    /// 在核验面板中打开已有的 JSONL 报告
+    Review { directory: PathBuf, report: PathBuf },
+    /// 在 Yande.re 匹配图片并自动更新高清原图
+    Similar(similar::Options),
+    /// 根据搜图报告更新高清原图
+    #[command(hide = true)]
+    Update {
+        report: PathBuf,
+        #[arg(long)]
+        html: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+    },
+}
+fn run(cmd: Commands) -> Result<ExitCode, Box<dyn Error>> {
+    match cmd {
+        Commands::Dedupe {
+            directory,
+            threshold,
+            safe,
+        } => {
+            let root = fs::canonicalize(directory)?;
+            let mut pairs = Vec::new();
+            let code = scan(&root, threshold, !safe, |left, right, similarity| {
+                pairs.push(Pair {
+                    left: left.into(),
+                    right: right.into(),
+                    similarity,
+                });
+                Ok(())
+            })?;
+            review::serve(&root, pairs)?;
+            Ok(code)
+        }
+        Commands::Review { directory, report } => {
+            use std::io::BufRead;
+            let mut pairs = Vec::new();
+            for line in io::BufReader::new(fs::File::open(report)?).lines() {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    pairs.push(serde_json::from_str(&line)?);
+                }
+            }
+            review::serve(&fs::canonicalize(directory)?, pairs)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Similar(opts) => Ok(similar::search(opts)?),
+        Commands::Update { report, html, all } => Ok(similar::update(&report, html, all)?),
+    }
 }
