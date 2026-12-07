@@ -37,3 +37,7 @@ test
 # Added by cargo
 
 /target
+
+# Local similarity reports
+/similar-report.json
+/similar-report.html
