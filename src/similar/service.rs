@@ -105,15 +105,23 @@ pub(super) fn detail(html: &str, base: &Url) -> Result<(Tags, Value)> {
         .get(post_id(base).unwrap_or(""))
         .unwrap_or(&Value::Null);
     let mut tags = Tags::default();
-    for (class, group) in [
-        ("artist", &mut tags.authors),
-        ("copyright", &mut tags.origins),
-        ("character", &mut tags.characters),
-    ] {
+    tags.uncensored = post["tags"]
+        .as_str()
+        .is_some_and(|tags| tags.split_whitespace().any(|tag| tag == "uncensored"));
+    for class in ["artist", "circle", "copyright", "character", "general"] {
         for a in doc.select(&selector(&format!("li.tag-type-{class} a[href]"))) {
             if let Some(url) = a.attr("href").and_then(|p| base.join(p).ok())
                 && let Some((_, v)) = url.query_pairs().find(|(k, _)| k == "tags")
             {
+                if class == "general" {
+                    tags.uncensored |= v.strip_prefix("general:").unwrap_or(&v) == "uncensored";
+                    continue;
+                }
+                let group = match class {
+                    "artist" | "circle" => &mut tags.authors,
+                    "copyright" => &mut tags.origins,
+                    _ => &mut tags.characters,
+                };
                 let name = v
                     .strip_prefix(&format!("{class}:"))
                     .unwrap_or(&v)
@@ -278,7 +286,6 @@ pub(super) fn search_one(
     client: &Client,
     base: &Url,
     path: &Path,
-    local: &Value,
     threshold: f64,
 ) -> Result<Evidence> {
     let candidates = candidates(client, base, path)?;
@@ -303,7 +310,6 @@ pub(super) fn search_one(
                 let (tags, original) = fetch_detail(client, &url)?;
                 candidate["similarity"] = json!(score);
                 candidate["tags"] = json!(tags);
-                candidate["remoteLarger"] = json!(larger(local, &original));
                 candidate["original"] = original;
                 evidence.matches.push(candidate);
             }

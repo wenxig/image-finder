@@ -218,7 +218,7 @@ pub fn candidates(
     let cutoff = (threshold - 6.).max(0.);
     for (batch, chunk) in paths.chunks(64).enumerate() {
         let start = batch * 64;
-        show_progress(start, paths.len(), interactive);
+        show_progress("查重", start, paths.len(), interactive);
         for (offset, item) in
             cache::load_batch(db.as_mut(), pool, chunk, |p| read(p, band), SIDE / 4)
                 .into_iter()
@@ -243,7 +243,7 @@ pub fn candidates(
             }
         }
     }
-    show_progress(paths.len(), paths.len(), interactive);
+    show_progress("查重", paths.len(), paths.len(), interactive);
     let selected: Vec<_> = paths
         .iter()
         .zip(keep)

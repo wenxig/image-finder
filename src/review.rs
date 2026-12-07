@@ -15,6 +15,12 @@ pub struct Pair {
     pub similarity: f64,
 }
 
+#[derive(Debug, PartialEq)]
+enum AfterAction {
+    ShowPage(usize),
+    Finished,
+}
+
 struct Review {
     pairs: Vec<Pair>,
     stamps: HashMap<PathBuf, Vec<u8>>,
@@ -86,7 +92,7 @@ impl Review {
         );
         Ok(())
     }
-    fn action(&mut self, action: &str) -> Result<bool> {
+    fn action(&mut self, action: &str) -> Result<AfterAction> {
         let pending = self.pending();
         if action == "finish" {
             ensure!(pending.is_empty(), "还有待核验的候选");
@@ -112,17 +118,21 @@ impl Review {
                     .map_err(|e| anyhow::anyhow!("删除 {} 失败：{e}", path.display()))?;
                 self.deleted.insert(path);
             }
-            return Ok(true);
+            return Ok(AfterAction::Finished);
         }
         ensure!(self.deleted.is_empty(), "批量删除已开始");
-        if action == "undo" {
-            let (_, path) = self
+        let page = if action == "undo" {
+            let (id, path) = self
                 .history
                 .pop()
                 .ok_or_else(|| anyhow::anyhow!("没有可撤销的决定"))?;
             if let Some(path) = path {
                 self.queued.remove(&path);
             }
+            // Reopening a decision can also restore earlier pairs sharing that file.
+            self.pending()
+                .binary_search(&id)
+                .expect("undone pair is pending")
         } else {
             let (id, side) = action
                 .split_once('/')
@@ -140,9 +150,10 @@ impl Review {
                 self.queued.insert(p.clone());
             }
             self.history.push((id, path));
-        }
+            0
+        };
         self.version += 1;
-        Ok(false)
+        Ok(AfterAction::ShowPage(page))
     }
     fn page(&self, key: &str, page: usize) -> String {
         let pending = self.pending();
@@ -153,32 +164,52 @@ impl Review {
                 self.version
             )
         };
+        let decision = |id: usize, side: &str, digit: u8, label: &str| {
+            format!(
+                "<form method=post action='/{key}/{}/{id}/{side}'><button aria-keyshortcuts='{digit}'><kbd>{digit}</kbd> {label}</button></form>",
+                self.version
+            )
+        };
         let mut body = format!(
             "<h1>图片查重核验</h1><p>共 {} 对 · 待核验 {} 对</p>",
             self.pairs.len(),
             pending.len()
         );
+        let can_undo = !self.history.is_empty() && self.deleted.is_empty();
+        body += "<nav>";
+        if page > 0 {
+            body += &format!("<a href='/?page={}'>上一对</a>", page - 1);
+        } else if can_undo {
+            body += &button("undo", "上一对");
+        }
+        if !pending.is_empty() {
+            body += &format!(" {} / {} ", page + 1, pending.len());
+            if page + 1 < pending.len() {
+                body += &format!("<a href='/?page={}'>下一对</a>", page + 1);
+            }
+        }
+        body += "</nav>";
         if let Some(&id) = pending.get(page) {
             let pair = &self.pairs[id];
-            body += &format!(
-                "<nav><a href='/?page={}'>上一对</a> {} / {} <a href='/?page={}'>下一对</a></nav><h2>相似度 {:.2}%</h2><main>",
-                page.saturating_sub(1),
-                page + 1,
-                pending.len(),
-                page + 1,
-                pair.similarity
-            );
-            for (side, p) in [("left", &pair.left), ("right", &pair.right)] {
+            body += &format!("<h2>相似度 {:.2}%</h2><main>", pair.similarity);
+            for (side, digit, p) in [("left", 1, &pair.left), ("right", 2, &pair.right)] {
                 let image = format!("/image/{id}/{side}");
+                let details = if self.check(p).is_ok() {
+                    source_details(p)
+                } else {
+                    "<p>源文件已变更或不可用</p>".into()
+                };
                 body += &format!(
-                    "<section><a href='{image}' target='_blank' rel='noopener'><img src='{image}' alt='{}'></a><h3>{}</h3>{}</section>",
+                    "<section><a href='{image}' target='_blank' rel='noopener'><img src='{image}' alt='{}'></a>{details}<h3>{}</h3><p class='source-path'>源路径 <code>{}</code></p>{}</section>",
                     name(p),
                     name(p),
-                    button(&format!("{id}/{side}"), "加入删除列表")
+                    escape(&p.to_string_lossy()),
+                    decision(id, side, digit, "加入删除列表")
                 );
             }
             body += "</main>";
-            body += &button(&format!("{id}/keep"), "保留这对图片");
+            body += &decision(id, "keep", 3, "保留这对图片");
+            body += "<script src='/shortcuts.js' defer></script>";
         }
         body += &format!("<h2>删除列表（{}）</h2><ul>", self.queued.len());
         for p in &self.queued {
@@ -193,7 +224,7 @@ impl Review {
             );
         }
         body += "</ul>";
-        if !self.history.is_empty() && self.deleted.is_empty() {
+        if can_undo && page > 0 {
             body += &button("undo", "撤销上一步");
         }
         if pending.is_empty() {
@@ -214,6 +245,37 @@ impl Review {
     }
 }
 
+fn source_details(path: &Path) -> String {
+    let size = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let bytes = meta.len();
+            if bytes < 1024 {
+                format!("<strong>{bytes} B</strong>")
+            } else {
+                let mut value = bytes as f64;
+                let mut unit = "B";
+                for next in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+                    if value < 1024.0 {
+                        break;
+                    }
+                    value /= 1024.0;
+                    unit = next;
+                }
+                format!("<strong>{value:.2} {unit}</strong> <small>（{bytes} 字节）</small>")
+            }
+        }
+        _ => return "<p>源文件大小不可用</p>".into(),
+    };
+    let image = match crate::image_header(path) {
+        Ok((format, width, height)) => {
+            let label = format!("{format:?}").to_uppercase();
+            format!("{label} · {width} × {height} 像素")
+        }
+        Err(_) => "格式和分辨率不可用".into(),
+    };
+    format!("<p class='source-size'>文件大小 {size}</p><p class='source-image'>{image}</p>")
+}
+
 pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -224,10 +286,10 @@ pub fn escape(s: &str) -> String {
 fn name(path: &Path) -> String {
     escape(&path.file_name().unwrap_or_default().to_string_lossy())
 }
-fn header(name: &str, value: &str) -> Header {
+pub(crate) fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).unwrap()
 }
-fn request_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+pub(crate) fn request_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
     req.headers()
         .iter()
         .find(|h| h.field.equiv(name))
@@ -251,6 +313,10 @@ fn image(review: &Review, url: &str, req: Request) -> Result<()> {
         return Ok(req.respond(Response::empty(404))?);
     };
     review.check(path)?;
+    serve_image(path, req)
+}
+
+pub(crate) fn serve_image(path: &Path, req: Request) -> Result<()> {
     let reader = image::ImageReader::open(path)?.with_guessed_format()?;
     let format = reader.format().ok_or_else(|| anyhow::anyhow!("未知格式"))?;
     let sandbox = header("Content-Security-Policy", "sandbox; default-src 'none'");
@@ -265,6 +331,7 @@ fn image(review: &Review, url: &str, req: Request) -> Result<()> {
         req.respond(
             Response::from_file(fs::File::open(path)?)
                 .with_header(sandbox)
+                .with_header(header("X-Content-Type-Options", "nosniff"))
                 .with_header(header("Content-Type", format.to_mime_type())),
         )?;
     } else {
@@ -275,6 +342,7 @@ fn image(review: &Review, url: &str, req: Request) -> Result<()> {
         req.respond(
             Response::from_data(bytes.into_inner())
                 .with_header(sandbox)
+                .with_header(header("X-Content-Type-Options", "nosniff"))
                 .with_header(header("Content-Type", "image/png")),
         )?;
     }
@@ -294,6 +362,14 @@ pub fn serve(root: &Path, pairs: Vec<Pair>) -> Result<()> {
         let url = req.url().to_owned();
         if request_header(&req, "Host") != Some(&host) {
             let _ = req.respond(Response::empty(403));
+            continue;
+        }
+        if req.method() == &Method::Get && url == "/shortcuts.js" {
+            let _ = req.respond(
+                Response::from_string(include_str!("shortcuts.js"))
+                    .with_header(header("Content-Type", "text/javascript; charset=utf-8"))
+                    .with_header(header("X-Content-Type-Options", "nosniff")),
+            );
             continue;
         }
         if req.method() == &Method::Get
@@ -318,7 +394,7 @@ pub fn serve(root: &Path, pairs: Vec<Pair>) -> Result<()> {
                 .strip_prefix(&format!("/{key}/{}/", review.version))
                 .map(|s| review.action(s))
             {
-                Some(Ok(true)) => {
+                Some(Ok(AfterAction::Finished)) => {
                     done = true;
                     Response::from_string(format!(
                         "{}<h1>核验完成</h1><p>已删除 {} 张图片，可关闭此页。</p>",
@@ -326,9 +402,9 @@ pub fn serve(root: &Path, pairs: Vec<Pair>) -> Result<()> {
                         review.deleted.len()
                     ))
                 }
-                Some(Ok(false)) => Response::from_string("")
+                Some(Ok(AfterAction::ShowPage(page))) => Response::from_string("")
                     .with_status_code(303)
-                    .with_header(header("Location", "/")),
+                    .with_header(header("Location", &format!("/?page={page}"))),
                 Some(Err(e)) => Response::from_string(format!(
                     "{}<p>{}</p><a href='/'>返回删除列表</a>",
                     include_str!("review.html"),
@@ -347,7 +423,7 @@ pub fn serve(root: &Path, pairs: Vec<Pair>) -> Result<()> {
             ("Referrer-Policy", "same-origin"),
             (
                 "Content-Security-Policy",
-                "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'",
+                "default-src 'none'; img-src 'self'; script-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'",
             ),
         ] {
             response.add_header(header(k, v));
@@ -382,6 +458,32 @@ mod tests {
         (dir, review, paths)
     }
     #[test]
+    fn cards_show_each_originals_size_format_dimensions_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let left = root.join("a&b.jpg");
+        let right = root.join("copy");
+        let mut ppm = b"P6\n32 16\n255\n".to_vec();
+        ppm.resize(ppm.len() + 32 * 16 * 3, 0);
+        fs::write(&left, &ppm).unwrap();
+        fs::write(&right, b"P6\n1 1\n255\nabc").unwrap();
+        let pairs = vec![Pair {
+            left: left.clone(),
+            right,
+            similarity: 99.0,
+        }];
+        let page = Review::new(&root, pairs).unwrap().page("token", 0);
+        let cards: Vec<_> = page.split("<section>").skip(1).collect();
+        assert_eq!(cards.len(), 2);
+        assert!(cards[0].contains("<strong>1.51 KiB</strong>"));
+        assert!(cards[0].contains(&format!("（{} 字节）", ppm.len())));
+        assert!(cards[0].contains("PNM · 32 × 16 像素"));
+        assert!(cards[0].contains(&escape(&left.to_string_lossy())));
+        assert!(cards[1].contains("<strong>14 B</strong>"));
+        assert!(cards[1].contains("PNM · 1 × 1 像素"));
+    }
+
+    #[test]
     fn queue_undo_keep_and_commit() {
         let (_dir, mut review, p) = fixture();
         assert!(review.page("token", 1).contains("/image/1/right"));
@@ -394,12 +496,36 @@ mod tests {
         review.action("1/left").unwrap();
         review.action("2/right").unwrap();
         assert!(p.iter().all(|p| p.is_file()));
-        assert!(review.action("finish").unwrap());
+        assert_eq!(review.action("finish").unwrap(), AfterAction::Finished);
         assert_eq!(
             p.iter().map(|p| p.exists()).collect::<Vec<_>>(),
             [true, false, true, true, false]
         );
     }
+    #[test]
+    fn previous_reopens_the_decided_pair_even_when_earlier_pairs_reappear() {
+        let (_dir, mut review, paths) = fixture();
+        assert!(!review.page("token", 0).contains("上一对"));
+        assert!(review.page("token", 1).contains("href='/?page=0'>上一对"));
+        review.action("1/left").unwrap();
+        assert_eq!(review.pending(), [2]);
+        assert!(review.page("token", 0).contains("/1/undo'><button>上一对"));
+        assert_eq!(review.action("undo").unwrap(), AfterAction::ShowPage(1));
+        assert!(review.page("token", 1).contains("/image/1/right"));
+        assert!(review.queued.is_empty());
+
+        review.action("1/keep").unwrap();
+        review.action("0/keep").unwrap();
+        review.action("2/right").unwrap();
+        assert!(review.page("token", 0).contains("/5/undo'><button>上一对"));
+        assert_eq!(review.action("undo").unwrap(), AfterAction::ShowPage(0));
+        review.action("2/left").unwrap();
+        assert!(paths.iter().all(|p| p.exists()));
+        assert_eq!(review.action("finish").unwrap(), AfterAction::Finished);
+        assert!(!paths[3].exists());
+        assert!(paths[1].exists() && paths[4].exists());
+    }
+
     #[test]
     fn changed_survivor_blocks_entire_batch() {
         let (_dir, mut review, p) = fixture();

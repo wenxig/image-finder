@@ -102,16 +102,16 @@ impl Fingerprint {
     }
 }
 
-fn show_progress(done: usize, total: usize, interactive: bool) {
+fn show_progress(label: &str, done: usize, total: usize, interactive: bool) {
     // Keep redirected logs readable on large scans.
-    if !interactive && done != total && !done.is_multiple_of(128) {
+    if !interactive && done != total && !done.is_multiple_of(total.div_ceil(100).clamp(1, 128)) {
         return;
     }
     const WIDTH: usize = 20;
     let percent = (done * 100).checked_div(total).unwrap_or(100);
     let filled = percent * WIDTH / 100;
     let bar = format!("{}{}", "#".repeat(filled), "-".repeat(WIDTH - filled));
-    let line = format!("查重 [{bar}] {percent:>3}% {done}/{total}");
+    let line = format!("{label} [{bar}] {percent:>3}% {done}/{total}");
     if interactive {
         eprint!("\r{line}");
         if done == total {
@@ -160,7 +160,7 @@ fn scan(
     let mut hits = 0;
     let mut done = 0;
     for batch in paths.chunks(64) {
-        show_progress(done, total, interactive);
+        show_progress("查重", done, total, interactive);
         for (path, loaded) in batch.iter().zip(cache::load_batch(
             db.as_mut(),
             &pool,
@@ -192,7 +192,7 @@ fn scan(
     }
 
     eprintln!("复用 {hits} 张图片的指纹");
-    show_progress(total, total, interactive);
+    show_progress("查重", total, total, interactive);
     eprintln!(
         "已读取 {} 张，找到 {matches} 对，跳过 {failures} 个文件",
         images.len()
@@ -235,8 +235,7 @@ fn score_files(paths: &[std::ffi::OsString]) -> Result<ExitCode, Box<dyn Error>>
     })
 }
 
-fn image_info(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
-    let bytes = fs::metadata(path)?.len();
+fn image_header(path: &Path) -> Result<(image::ImageFormat, u32, u32), Box<dyn Error>> {
     let reader = ImageReader::open(path)?.with_guessed_format()?;
     let format = reader.format().ok_or("无法识别图片格式")?;
     let mut decoder = reader.into_decoder()?;
@@ -247,6 +246,12 @@ fn image_info(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
         Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => (height, width),
         _ => (width, height),
     };
+    Ok((format, width, height))
+}
+
+fn image_info(path: &Path) -> Result<serde_json::Value, Box<dyn Error>> {
+    let bytes = fs::metadata(path)?.len();
+    let (format, width, height) = image_header(path)?;
     Ok(json!({
         "path": path.display().to_string(),
         "width": width,
@@ -373,7 +378,7 @@ enum Commands {
     },
     /// 在核验面板中打开已有的 JSONL 报告
     Review { directory: PathBuf, report: PathBuf },
-    /// 在 Yande.re 匹配图片并自动更新高清原图
+    /// 在 Yande.re 匹配图片并在网页中选择高清原图
     Similar(similar::Options),
     /// 根据搜图报告更新高清原图
     #[command(hide = true)]
@@ -381,8 +386,8 @@ enum Commands {
         report: PathBuf,
         #[arg(long)]
         html: Option<PathBuf>,
-        #[arg(long)]
-        all: bool,
+        #[command(flatten)]
+        options: similar::ReviewOptions,
     },
 }
 fn run(cmd: Commands) -> Result<ExitCode, Box<dyn Error>> {
@@ -418,6 +423,10 @@ fn run(cmd: Commands) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Similar(opts) => Ok(similar::search(opts)?),
-        Commands::Update { report, html, all } => Ok(similar::update(&report, html, all)?),
+        Commands::Update {
+            report,
+            html,
+            options,
+        } => Ok(similar::update(&report, html, options)?),
     }
 }

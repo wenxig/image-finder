@@ -7,6 +7,29 @@ fn ppm(size: usize) -> Vec<u8> {
     bytes.extend([120, 40, 180].repeat(size * size));
     bytes
 }
+fn submit_choices(choices: Vec<Option<usize>>) -> impl FnOnce(&str) {
+    move |origin| {
+        let origin = origin.to_owned();
+        std::thread::spawn(move || {
+            let client = Client::builder().no_proxy().build().unwrap();
+            let data: Value = client
+                .get(format!("{origin}/data"))
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            let url = format!("{origin}{}", data["submit"].as_str().unwrap());
+            client
+                .post(url)
+                .header("Origin", origin)
+                .json(&choices)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        });
+    }
+}
 #[test]
 fn parser_prefers_lossless_original_and_full_size_metadata() {
     let page = Url::parse("https://yande.re/post/show/123").unwrap();
@@ -28,12 +51,12 @@ fn parser_prefers_lossless_original_and_full_size_metadata() {
     let local = json!({"width":100,"height":100,"bytes":1000});
     for (w, h, size, expected) in [
         (105, 105, 1000, false),
-        (106, 100, 1000, true),
-        (100, 100, 1051, true),
-        (94, 94, 5000, false),
+        (110, 110, 1000, true),
+        (100, 100, 1200, true),
+        (94, 94, 5000, true),
     ] {
         assert_eq!(
-            larger(&local, &json!({"width":w,"height":h,"bytes":size})),
+            larger(&local, &json!({"width":w,"height":h,"bytes":size}), 15.),
             expected
         );
     }
@@ -62,7 +85,11 @@ fn searches_retries_caches_renames_and_updates_with_verified_downloads() -> Resu
             } else if path == "/preview.png" {
                 ppm(32)
             } else if path == "/post/show/123" {
-                br#"<ul><li class="tag-type-artist"><a href="/post?tags=artist%3Aexample">example</a></li></ul><div class="sidebar"><div id="stats"><li>Size: 64x64</li></div><a id="highres" href="/full.ppm"></a></div>"#.to_vec()
+                br#"<ul><li class="tag-type-artist"><a href="/post?tags=artist%3Aexample">example</a></li><li class="tag-type-circle"><a href="/post?tags=studio">studio</a></li><li class="tag-type-general"><a href="/post?tags=uncensored">uncensored</a></li></ul><div class="sidebar"><div id="stats"><li>Size: 64x64</li></div><a id="highres" href="/full.ppm"></a></div>"#.to_vec()
+            } else if path == "/post/show/456" {
+                br#"<li class="tag-type-general"><a href="/post?tags=uncensored">uncensored</a></li><div class="sidebar"><a id="highres" href="/other.ppm"></a></div>"#.to_vec()
+            } else if path == "/other.ppm" {
+                ppm(96)
             } else if path == "/full.ppm" && !broken.load(Ordering::SeqCst) {
                 ppm(64)
             } else {
@@ -85,18 +112,18 @@ fn searches_retries_caches_renames_and_updates_with_verified_downloads() -> Resu
         refresh: false,
         threshold: 96.,
     };
-    let mut item = search.item(&path);
+    let mut item = search.item(&path, 15.);
     assert_eq!(item["status"], "matched", "{item}");
     assert_eq!(item["similarity"], 100.0);
     assert_eq!(item["updateAvailable"], true);
     let copy = root.join("copy.ppm");
     fs::copy(&path, &copy)?;
     search.shared.lock().unwrap().clear();
-    assert_eq!(search.item(&copy)["status"], "matched");
+    assert_eq!(search.item(&copy, 15.)["status"], "matched");
     assert_eq!(uploads.load(Ordering::SeqCst), 1);
     search.shared.lock().unwrap().clear();
     search.refresh = true;
-    assert_eq!(search.item(&copy)["status"], "matched");
+    assert_eq!(search.item(&copy, 15.)["status"], "matched");
     assert_eq!(uploads.load(Ordering::SeqCst), 2);
     search.shared.lock().unwrap().clear();
     search.refresh = false;
@@ -107,7 +134,7 @@ fn searches_retries_caches_renames_and_updates_with_verified_downloads() -> Resu
         .lock()
         .unwrap()
         .execute("UPDATE searches SET expires=0", [])?;
-    assert_eq!(search.item(&copy)["status"], "matched");
+    assert_eq!(search.item(&copy, 15.)["status"], "matched");
     assert_eq!(uploads.load(Ordering::SeqCst), 3);
     rename_match(&mut item)?;
     let renamed = PathBuf::from(item["path"].as_str().unwrap());
@@ -117,17 +144,64 @@ fn searches_retries_caches_renames_and_updates_with_verified_downloads() -> Resu
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("[example]()")
+            .starts_with("[example,studio]()")
     );
     let json = root.join("report.json");
     let html = root.join("report.html");
     report::write(&json, &html, json!({"items":[item],"threshold":96}))?;
     assert!(fs::read_to_string(&html)?.contains("可更新高清图"));
-    assert_eq!(update(&json, None, false)?, ExitCode::from(2));
+    assert_eq!(
+        report::update_with(
+            &json,
+            None,
+            ReviewOptions {
+                all: false,
+                size_threshold: 15.
+            },
+            submit_choices(vec![Some(0)])
+        )?,
+        ExitCode::from(2)
+    );
     assert_eq!(fs::read(&renamed)?, ppm(32));
     corrupt.store(false, Ordering::SeqCst);
-    assert_eq!(update(&json, None, false)?, ExitCode::SUCCESS);
-    assert_eq!(fs::read(&renamed)?, ppm(64));
+    let mut multi: Value = serde_json::from_reader(fs::File::open(&json)?)?;
+    let item = &mut multi["items"][0];
+    item["matches"][0]["tags"]
+        .as_object_mut()
+        .unwrap()
+        .remove("uncensored");
+    let mut second = item["matches"][0].clone();
+    second["postUrl"] = json!(format!("{base}/post/show/456"));
+    let mut hidden = second.clone();
+    hidden["tags"]["uncensored"] = json!(false);
+    hidden["postUrl"] = json!(format!("{base}/hidden"));
+    item["matches"].as_array_mut().unwrap().push(hidden);
+    item["matches"].as_array_mut().unwrap().push(second);
+    item["matches"][0]["remoteLarger"] = json!(false);
+    let mut keep = item.clone();
+    keep["path"] = json!(copy);
+    multi["items"].as_array_mut().unwrap().push(keep);
+    report::write(&json, &html, multi)?;
+    assert_eq!(
+        report::update_with(
+            &json,
+            None,
+            ReviewOptions {
+                all: false,
+                size_threshold: 15.
+            },
+            submit_choices(vec![Some(1), None])
+        )?,
+        ExitCode::SUCCESS
+    );
+    assert_eq!(fs::read(&renamed)?, ppm(96));
+    assert_eq!(fs::read(&copy)?, ppm(32));
+    let result: Value = serde_json::from_reader(fs::File::open(&json)?)?;
+    assert_eq!(
+        result["items"][0]["postUrl"],
+        format!("{base}/post/show/456")
+    );
+    assert_eq!(result["items"][1]["updateSkipped"], true);
     assert!(fs::read_to_string(&html)?.contains("已更新高清图"));
     // Exercise the CLI defaults end to end with the same service responses.
     for search_only in [true, false] {
@@ -149,7 +223,13 @@ fn searches_retries_caches_renames_and_updates_with_verified_downloads() -> Resu
         let crate::Commands::Similar(opts) = crate::Cli::try_parse_from(args)?.command else {
             unreachable!()
         };
-        assert_eq!(search_at(opts, &base, None)?, ExitCode::SUCCESS);
+        assert_eq!(
+            search_at(opts, &base, None, |origin| {
+                assert!(!search_only);
+                submit_choices(vec![Some(0)])(origin);
+            })?,
+            ExitCode::SUCCESS
+        );
         let report: Value = serde_json::from_reader(fs::File::open(&json)?)?;
         let item = &report["items"][0];
         assert_eq!(item["updatedAt"].is_null(), search_only);
@@ -160,5 +240,41 @@ fn searches_retries_caches_renames_and_updates_with_verified_downloads() -> Resu
     }
     server.unblock();
     worker.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn all_respects_report_size_threshold_even_with_stale_flags() -> Result<()> {
+    use clap::Parser;
+    let crate::Commands::Similar(opts) = crate::Cli::try_parse_from([
+        "image-finder",
+        "similar",
+        "report.json",
+        "--all",
+        "--size-threshold",
+        "15.5",
+    ])?
+    .command
+    else {
+        unreachable!()
+    };
+    let mut item = json!({
+        "status":"matched", "path":"local.png", "local":{"bytes":845},
+        "matches":[{"postUrl":"first","tags":{"uncensored":true},"original":{"url":"/a","bytes":900}},
+                   {"postUrl":"second","tags":{"uncensored":true},"original":{"url":"/b","bytes":1000},"remoteLarger":true}],
+        "updateAvailable":true
+    });
+    assess_matches(&mut item, opts.review.size_threshold);
+    assert_eq!(item["updateAvailable"], false); // Exactly 15.5% smaller.
+    assert!(
+        review::choose(std::slice::from_ref(&item), opts.review.all, |_| panic!(
+            "unexpected review"
+        ))?
+        .is_empty()
+    );
+    assess_matches(&mut item, 15.);
+    assert_eq!(item["updateAvailable"], true);
+    assert_eq!(item["matches"][0]["remoteLarger"], false);
+    assert_eq!(item["matches"][1]["remoteLarger"], true);
     Ok(())
 }

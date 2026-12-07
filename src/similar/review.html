@@ -1,0 +1,20 @@
+<style>
+.review-header,nav{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;justify-content:space-between}
+#candidates{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:1rem}
+article{background:#24282e;border:2px solid transparent;border-radius:.5rem;padding:.75rem}
+article img{height:26vh}article[data-selected]{border-color:#a3d5ff}
+button[aria-pressed=true]{background:#28597a}button:disabled{opacity:.55;cursor:default}
+#path,#summary li{overflow-wrap:anywhere}#summary li{margin:.6rem 0}
+@media(min-width:641px){.local{position:sticky;top:1rem;align-self:flex-start}}
+[hidden]{display:none!important}
+</style>
+<body>
+<header class="review-header"><h1>图片更新审核</h1><nav>
+<button id="prev">上一页</button><span id="progress"></span><button id="next">下一页</button>
+<button id="list">选择清单</button></nav></header>
+<main hidden id="compare">
+<section class="local"><h2>本地图片</h2><img id="source" alt="本地图片"><p id="path"></p><p id="size"></p><button id="keep">保留本地图</button></section>
+<section><h2>备选图片</h2><div id="candidates"></div></section>
+</main>
+<section hidden id="summary"><h2>选择清单</h2><p>未选择的图片将保留本地图。</p><ol id="choices"></ol><button id="finish">确认并应用</button></section>
+<p role="status" id="status"></p><script src="/review.js" type="module"></script></body></html>
